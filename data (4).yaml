@@ -1,0 +1,175 @@
+names:
+- '0'
+- '1'
+- Adjustable Vise grips
+- Adjustable Wrench old
+- Adjustable Wrench
+- Adjustable wrench
+- Alan Wrench Set
+- Alen Wrench Black
+- Alen Wrench Set
+- Alen Wrench T handle
+- Alen Wrench metal
+- Alen Wrench red metal
+- Allen Wrench set
+- Alligator Wrench
+- Ball Point Hammer Black
+- Ball Point Hammer Wood Handle
+- Basin Wrench
+- Bent Nose Pliers
+- Bionic Wrench
+- Box end wrench Black
+- Box end wrench
+- Bung Wrench
+- C Clamp Black
+- C Clamp
+- Caliper
+- Chain Nose Pliers
+- Chave_Inglesa
+- Combination Wrench
+- Cone Wrench
+- Dead Blow Hammer Wood Handle
+- Die Stock Holder Wrench
+- Die
+- Double Box-end Wrench
+- Double Open-end Wrench
+- Drill
+- Driver
+- End Nipper Black
+- Face Spanner Wrench
+- Flare Nut Wrench
+- Flat Head Screwdriver
+- Hammer Black
+- Hammer Plastic Handle
+- Hammer Wood Handle
+- Hammer Wrench
+- Hammer
+- Hardhat
+- Hook Wrench
+- Level
+- Line wrench Black
+- Linesman-s Pliers Black
+- Mallet Black
+- Mallet
+- Measuring Tape
+- Needle Nose Pliers
+- Nipper Pliers
+- Nuts
+- PARK TOOL BBT-9 BB BOTTOM BRACKET WRENCH
+- Paint Brush
+- PaintBrush Black
+- Philips Screwdriver
+- Pipe Wrench
+- Plaster Trowel
+- Pliers Wrench
+- Pliers
+- Ratcheting Wrench
+- Rope
+- Ruler
+- Saw Black
+- Screw Driver
+- Screw
+- Screwdriver
+- Shimano Pro HG Chain Tool
+- Single Open-end Wrench
+- Socket Screwdriver
+- Socket Set
+- Socket Wrench
+- Socket set
+- Socket
+- Spanner Wrench Black
+- Spanner Wrench double sided
+- Spanner Wrench
+- Spring Joint Caliper
+- Straight Peen Hammer Black
+- Tap Wrench
+- Tap
+- Tape Measure
+- Tape mesure
+- Tongue and Groove Pliers
+- Tongue and groove wrench Black
+- Tool Box
+- Toolbox
+- Torque Wrench
+- Triangular Socket Wrench
+- Wire Cutter Black
+- Wire Cutter
+- Wrench and spanner wrench
+- Wrench
+- chain wrench
+- charuco board
+- compass
+- hammer Black
+- hammer
+- phillips head screwdriver Black
+- plier
+- pliers
+- rivet gun
+- scissors
+- screw driver
+- screwdriver
+- vise grip pliers
+- washer
+- wrench 1-2
+- wrench 1-4
+- wrench 10mm
+- wrench 11-16
+- wrench 11mm
+- wrench 12mm
+- wrench 13-16
+- wrench 13mm
+- wrench 14mm
+- wrench 15mm
+- wrench 16mm
+- wrench 17mm
+- wrench 18mm
+- wrench 19mm
+- wrench 20mm
+- wrench 21mm
+- wrench 22mm
+- wrench 23mm
+- wrench 24mm
+- wrench 3-4
+- wrench 3-8
+- wrench 5-16
+- wrench 5-8
+- wrench 7-16
+- wrench 7-8
+- wrench 8-16
+- wrench 9-16
+- wrench Black
+- wrench Double ended 1 1
+- wrench Double ended 10 11
+- wrench Double ended 11 10
+- wrench Double ended 12 13
+- wrench Double ended 13 12
+- wrench Double ended 14 15
+- wrench Double ended 15 14
+- wrench Double ended 16 17
+- wrench Double ended 17 16
+- wrench Double ended 18 19
+- wrench Double ended 20 18
+- wrench Double ended 20 22
+- wrench Double ended 22 19
+- wrench Double ended 3-4
+- wrench Double ended 5-8
+- wrench Double ended 6 7
+- wrench Double ended 7 6
+- wrench Double ended 7-16
+- wrench Double ended 7-8
+- wrench Double ended 8 9
+- wrench Double ended 9 8
+- wrench Double ended 9-16 1-2
+- wrench Double ended Black
+- wrench Double ended
+- wrench
+nc: 164
+roboflow:
+  license: CC BY 4.0
+  project: tools-vsisj
+  url: https://universe.roboflow.com/william-pfeffer-86r2c/tools-vsisj/dataset/5
+  version: 5
+  workspace: william-pfeffer-86r2c
+test: ../test/images
+train: ../train/images
+val: ../valid/images
