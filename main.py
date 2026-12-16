@@ -1,5 +1,6 @@
 import os
 import csv
+import math
 import cv2
 import numpy as np
 import tkinter as tk
@@ -9,6 +10,8 @@ from ultralytics import YOLO
 import arabic_reshaper
 from bidi.algorithm import get_display
 from PIL import Image, ImageFont, ImageDraw, ImageTk
+
+from ruler_measure import bounding_box_length_cm, centimeters_per_pixel
 
 
 # ======================
@@ -183,6 +186,7 @@ arabic_labels = {
 
 MODEL_PATH = "best.pt"
 CONF = 0.25
+DEFAULT_RULER_LENGTH_CM = 30.0
 
 # خط يدعم العربية (ويندوز)
 FONT_CANDIDATES = [
@@ -278,6 +282,13 @@ def annotate_with_labels(frame_bgr, detections, font):
         ty = max(0, y1 - (FONT_SIZE * 2 + 14))
         draw.text((x1, ty), ar_text, font=font, fill=(255, 255, 255))
         draw.text((x1, ty + FONT_SIZE + 4), en_text, font=font, fill=(255, 255, 255))
+        if "length_cm" in det:
+            draw.text(
+                (x1, ty + (FONT_SIZE + 4) * 2),
+                f"{det['length_cm']:.1f} cm",
+                font=font,
+                fill=(255, 255, 255),
+            )
 
     out = cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
     return out
@@ -307,8 +318,16 @@ class App:
         self.frame_count = 0
         self.next_capture_allowed_at = 0  # وقت مسموح فيه الالتقاط (ms)
         self.snapshots = []  # list of dicts {time, detections, orig, annotated}
+        self.reference_length_var = tk.StringVar(value=str(DEFAULT_RULER_LENGTH_CM))
+        self.ruler_points = []
+        self.cm_per_pixel = None
+        self.calibration_mode = False
+        self.latest_source_frame = None
+        self.displayed_image_geometry = {}
 
         self.build_ui()
+        self.root.bind_all("<KeyPress-r>", self.handle_recalibration_key)
+        self.root.bind_all("<KeyPress-R>", self.handle_recalibration_key)
 
         self.training_map = try_read_training_map()
         self.update_accuracy_label()
@@ -327,6 +346,29 @@ class App:
         self.lbl_accuracy = tk.Label(top, text="", fg="green")
         self.lbl_accuracy.pack(side="right")
 
+        ruler_controls = tk.Frame(self.root)
+        ruler_controls.pack(fill="x", padx=10)
+        tk.Label(ruler_controls, text="طول المسطرة (سم):").pack(side="left")
+        self.reference_length_entry = tk.Entry(
+            ruler_controls, textvariable=self.reference_length_var, width=8
+        )
+        self.reference_length_entry.pack(side="left", padx=5)
+        tk.Button(
+            ruler_controls,
+            text="معايرة المسطرة",
+            command=self.begin_ruler_calibration,
+        ).pack(side="left", padx=5)
+        tk.Button(
+            ruler_controls,
+            text="تطبيق الطول",
+            command=self.apply_reference_length,
+        ).pack(side="left", padx=5)
+        tk.Label(
+            ruler_controls,
+            text="انقر نقطتين على طرفي المسطرة؛ اضغط R لإعادة المعايرة",
+            fg="gray",
+        ).pack(side="left", padx=8)
+
         mid = tk.Frame(self.root)
         mid.pack(fill="both", expand=True, padx=10, pady=10)
 
@@ -334,20 +376,24 @@ class App:
         left.pack(side="left", fill="both", expand=True, padx=5)
         self.lbl_orig_img = tk.Label(left)
         self.lbl_orig_img.pack(fill="both", expand=True)
+        self.lbl_orig_img.bind("<Button-1>", self.on_calibration_click)
 
         right = tk.LabelFrame(mid, text="الصورة بعد التحليل")
         right.pack(side="left", fill="both", expand=True, padx=5)
         self.lbl_result_img = tk.Label(right)
         self.lbl_result_img.pack(fill="both", expand=True)
 
-        bottom = tk.LabelFrame(self.root, text="النتائج (عربي + إنجليزي + الثقة + الإحداثيات)")
+        bottom = tk.LabelFrame(
+            self.root, text="النتائج (الاسم + الثقة + الطول + الإحداثيات)"
+        )
         bottom.pack(fill="both", expand=False, padx=10, pady=10)
 
-        cols = ("arabic", "english", "conf", "x1", "y1", "x2", "y2")
+        cols = ("arabic", "english", "conf", "length", "x1", "y1", "x2", "y2")
         self.tree = ttk.Treeview(bottom, columns=cols, show="headings", height=7)
         self.tree.heading("arabic", text="الاسم بالعربي")
         self.tree.heading("english", text="الاسم بالإنجليزي")
         self.tree.heading("conf", text="الثقة %")
+        self.tree.heading("length", text="الطول سم")
         self.tree.heading("x1", text="x1")
         self.tree.heading("y1", text="y1")
         self.tree.heading("x2", text="x2")
@@ -356,6 +402,7 @@ class App:
         self.tree.column("arabic", width=240)
         self.tree.column("english", width=240)
         self.tree.column("conf", width=80)
+        self.tree.column("length", width=90)
         for c in ("x1", "y1", "x2", "y2"):
             self.tree.column(c, width=60)
 
@@ -409,6 +456,7 @@ class App:
                 det["ar_label"],
                 det["eng_label"],
                 f"{conf_pct:.1f}",
+                f"{det['length_cm']:.1f}" if "length_cm" in det else "—",
                 det["x1"], det["y1"], det["x2"], det["y2"]
             ))
 
@@ -418,6 +466,7 @@ class App:
     def show_on_label(self, label_widget, frame_bgr, target_width=560):
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         img = Image.fromarray(rgb)
+        source_size = img.size
 
         w, h = img.size
         if w > target_width:
@@ -425,8 +474,118 @@ class App:
             img = img.resize((int(w * scale), int(h * scale)))
 
         tk_img = ImageTk.PhotoImage(img)
-        label_widget.config(image=tk_img)
+        label_widget.config(image=tk_img, anchor="nw")
         label_widget.image = tk_img
+        self.displayed_image_geometry[label_widget] = (source_size, img.size)
+
+    def _reference_length_cm(self):
+        try:
+            length = float(self.reference_length_var.get())
+        except ValueError as exc:
+            raise ValueError("أدخل طول المسطرة بالسنتيمتر كرقم صالح.") from exc
+        if not math.isfinite(length) or length <= 0:
+            raise ValueError("يجب أن يكون طول المسطرة أكبر من صفر.")
+        return length
+
+    def begin_ruler_calibration(self):
+        if self.latest_source_frame is None:
+            self.set_status("حمّل صورة أو شغّل الكاميرا أولاً.", "red")
+            return
+        try:
+            self._reference_length_cm()
+        except ValueError as exc:
+            messagebox.showerror("طول المسطرة غير صالح", str(exc))
+            return
+
+        self.ruler_points = []
+        self.cm_per_pixel = None
+        self.calibration_mode = True
+        self.set_status("انقر نقطتين على طرفي المسطرة في الصورة المعروضة.", "blue")
+
+    def apply_reference_length(self):
+        if len(self.ruler_points) != 2:
+            self.begin_ruler_calibration()
+            return
+        try:
+            self.cm_per_pixel = centimeters_per_pixel(
+                self.ruler_points[0],
+                self.ruler_points[1],
+                self._reference_length_cm(),
+            )
+        except ValueError as exc:
+            messagebox.showerror("تعذر تطبيق طول المسطرة", str(exc))
+            return
+
+        self.set_status(
+            f"تم تحديث المعايرة: {self._reference_length_cm():g} سم.", "green"
+        )
+        self._refresh_static_measurement()
+
+    def handle_recalibration_key(self, event):
+        if event.widget is self.reference_length_entry:
+            return None
+        self.begin_ruler_calibration()
+        return "break"
+
+    def on_calibration_click(self, event):
+        if not self.calibration_mode:
+            return
+        geometry = self.displayed_image_geometry.get(self.lbl_orig_img)
+        if geometry is None:
+            return
+
+        (source_width, source_height), (display_width, display_height) = geometry
+        if not (0 <= event.x < display_width and 0 <= event.y < display_height):
+            return
+        point = (
+            event.x * source_width / display_width,
+            event.y * source_height / display_height,
+        )
+        self.ruler_points.append(point)
+        preview = self.latest_source_frame.copy()
+        for selected_point in self.ruler_points:
+            cv2.circle(
+                preview, tuple(map(int, selected_point)), 6, (0, 255, 255), -1
+            )
+        if len(self.ruler_points) == 2:
+            cv2.line(
+                preview,
+                tuple(map(int, self.ruler_points[0])),
+                tuple(map(int, self.ruler_points[1])),
+                (0, 255, 255),
+                2,
+            )
+        self.show_on_label(self.lbl_orig_img, preview)
+        if len(self.ruler_points) < 2:
+            self.set_status("تم اختيار النقطة الأولى؛ انقر النقطة الثانية.", "blue")
+            return
+
+        try:
+            self.cm_per_pixel = centimeters_per_pixel(
+                self.ruler_points[0],
+                self.ruler_points[1],
+                self._reference_length_cm(),
+            )
+        except ValueError as exc:
+            self.ruler_points = []
+            self.set_status(str(exc), "red")
+            return
+
+        self.calibration_mode = False
+        self.set_status(
+            f"اكتملت المعايرة: {self._reference_length_cm():g} سم.", "green"
+        )
+        self._refresh_static_measurement()
+
+    def _refresh_static_measurement(self):
+        if self.latest_source_frame is None or self.camera_running:
+            return
+        detections = self.run_inference(self.latest_source_frame)
+        annotated = annotate_with_labels(
+            self.latest_source_frame, detections, self.font
+        )
+        self.show_on_label(self.lbl_result_img, annotated)
+        self.fill_table(detections)
 
     def run_inference(self, frame_bgr):
         results = self.model(frame_bgr, conf=CONF, verbose=False)[0]
@@ -445,6 +604,10 @@ class App:
                 "ar_label": ar_label,
                 "conf": conf
             })
+            if self.cm_per_pixel is not None:
+                detections[-1]["length_cm"] = bounding_box_length_cm(
+                    x1, y1, x2, y2, self.cm_per_pixel
+                )
         return detections
 
     # ============ Snapshots log ============
@@ -484,6 +647,7 @@ class App:
             return
 
         snap = self.snapshots[idx]
+        self.latest_source_frame = snap["orig"].copy()
         self.show_on_label(self.lbl_orig_img, snap["orig"])
         self.show_on_label(self.lbl_result_img, snap["annotated"])
         self.fill_table(snap["detections"])
@@ -504,6 +668,10 @@ class App:
             messagebox.showerror("خطأ", "لم أستطع قراءة الصورة.")
             return
 
+        self.ruler_points = []
+        self.cm_per_pixel = None
+        self.calibration_mode = False
+        self.latest_source_frame = img.copy()
         self.set_status("🔎 جاري تحليل الصورة...", "blue")
         self.show_on_label(self.lbl_orig_img, img)
 
@@ -534,6 +702,9 @@ class App:
 
         self.cap = cap
         self.camera_running = True
+        self.ruler_points = []
+        self.cm_per_pixel = None
+        self.calibration_mode = False
         self.frame_count = 0
         self.next_capture_allowed_at = 0
 
@@ -569,8 +740,31 @@ class App:
             self.stop_camera()
             return
 
-        # عرض بث الكاميرا
-        self.show_on_label(self.lbl_orig_img, frame)
+        self.latest_source_frame = frame.copy()
+        preview = frame.copy()
+        for point in self.ruler_points:
+            cv2.circle(
+                preview, tuple(map(int, point)), 6, (0, 255, 255), -1
+            )
+        if len(self.ruler_points) == 2:
+            cv2.line(
+                preview,
+                tuple(map(int, self.ruler_points[0])),
+                tuple(map(int, self.ruler_points[1])),
+                (0, 255, 255),
+                2,
+            )
+        if self.calibration_mode:
+            cv2.putText(
+                preview,
+                "Click 2 points on ruler",
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 255, 255),
+                2,
+            )
+        self.show_on_label(self.lbl_orig_img, preview)
 
         self.frame_count += 1
         run_now = (self.frame_count % INFER_EVERY_N_FRAMES == 0)
