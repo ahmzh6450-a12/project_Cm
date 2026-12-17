@@ -22,6 +22,11 @@ class RulerMeasureTests(unittest.TestCase):
 
         self.assertAlmostEqual(scale, 0.125)
 
+    def test_calculates_scale_from_fractional_click_coordinates(self):
+        scale = centimeters_per_pixel((1.25, 2.5), (4.25, 6.5), 10.0)
+
+        self.assertAlmostEqual(scale, 2.0)
+
     def test_rejects_calibration_points_with_invalid_dimensions(self):
         with self.assertRaises(ValueError):
             centimeters_per_pixel((0, 0, 0), (10, 0, 0))
@@ -52,9 +57,19 @@ class RulerMeasureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     centimeters_per_pixel((0, 0), (10, 0), reference_length)
 
+    def test_rejects_boolean_calibration_values(self):
+        with self.assertRaises(ValueError):
+            centimeters_per_pixel((False, 0), (10, 0))
+        with self.assertRaises(ValueError):
+            centimeters_per_pixel((0, 0), (10, 0), True)
+
     def test_rejects_calibration_distance_that_overflows(self):
         with self.assertRaises(ValueError):
             centimeters_per_pixel((-1e308, 0), (1e308, 0), 30.0)
+
+    def test_rejects_scale_that_underflows_to_zero(self):
+        with self.assertRaises(ValueError):
+            centimeters_per_pixel((0, 0), (1e308, 0), 5e-324)
 
     def test_measures_longest_bounding_box_dimension(self):
         length = bounding_box_length_cm(10, 20, 110, 70, 0.25)
