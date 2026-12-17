@@ -368,6 +368,12 @@ class App:
             text="انقر نقطتين على طرفي المسطرة؛ اضغط R لإعادة المعايرة",
             fg="gray",
         ).pack(side="left", padx=8)
+        self.lbl_calibration = tk.Label(
+            ruler_controls,
+            text="المعايرة: غير معاير — الأطوال غير متاحة",
+            fg="red",
+        )
+        self.lbl_calibration.pack(side="right", padx=5)
 
         mid = tk.Frame(self.root)
         mid.pack(fill="both", expand=True, padx=10, pady=10)
@@ -487,6 +493,21 @@ class App:
             raise ValueError("يجب أن يكون طول المسطرة أكبر من صفر.")
         return length
 
+    def _update_calibration_status(self, error=None):
+        if error:
+            text = f"المعايرة: خطأ — {error}"
+            color = "red"
+        elif self.calibration_mode:
+            text = "المعايرة: اختر نقطتين على المسطرة"
+            color = "blue"
+        elif self.cm_per_pixel is None:
+            text = "المعايرة: غير معاير — الأطوال غير متاحة"
+            color = "red"
+        else:
+            text = f"المعايرة: جاهز ({self.cm_per_pixel:.4f} سم/بكسل)"
+            color = "green"
+        self.lbl_calibration.config(text=text, fg=color)
+
     def begin_ruler_calibration(self):
         if self.latest_source_frame is None:
             self.set_status("حمّل صورة أو شغّل الكاميرا أولاً.", "red")
@@ -500,6 +521,7 @@ class App:
         self.ruler_points = []
         self.cm_per_pixel = None
         self.calibration_mode = True
+        self._update_calibration_status()
         self.set_status("انقر نقطتين على طرفي المسطرة في الصورة المعروضة.", "blue")
 
     def apply_reference_length(self):
@@ -519,6 +541,7 @@ class App:
         self.set_status(
             f"تم تحديث المعايرة: {self._reference_length_cm():g} سم.", "green"
         )
+        self._update_calibration_status()
         self._refresh_static_measurement()
 
     def handle_recalibration_key(self, event):
@@ -557,6 +580,7 @@ class App:
             )
         self.show_on_label(self.lbl_orig_img, preview)
         if len(self.ruler_points) < 2:
+            self._update_calibration_status()
             self.set_status("تم اختيار النقطة الأولى؛ انقر النقطة الثانية.", "blue")
             return
 
@@ -568,10 +592,12 @@ class App:
             )
         except ValueError as exc:
             self.ruler_points = []
+            self._update_calibration_status(error=str(exc))
             self.set_status(str(exc), "red")
             return
 
         self.calibration_mode = False
+        self._update_calibration_status()
         self.set_status(
             f"اكتملت المعايرة: {self._reference_length_cm():g} سم.", "green"
         )
@@ -591,23 +617,33 @@ class App:
         results = self.model(frame_bgr, conf=CONF, verbose=False)[0]
         detections = []
         for box in results.boxes:
-            x1, y1, x2, y2 = map(int, box.xyxy[0])
+            box_coordinates = tuple(float(value) for value in box.xyxy[0])
+            x1, y1, x2, y2 = map(int, box_coordinates)
             class_id = int(box.cls[0])
             conf = float(box.conf[0])
 
             eng_label = self.model.names.get(class_id, str(class_id))
             ar_label = arabic_labels.get(eng_label, eng_label)
 
-            detections.append({
+            detection = {
                 "x1": x1, "y1": y1, "x2": x2, "y2": y2,
                 "eng_label": eng_label,
                 "ar_label": ar_label,
                 "conf": conf
-            })
+            }
             if self.cm_per_pixel is not None:
-                detections[-1]["length_cm"] = bounding_box_length_cm(
-                    x1, y1, x2, y2, self.cm_per_pixel
-                )
+                try:
+                    detection["length_cm"] = bounding_box_length_cm(
+                        *box_coordinates, self.cm_per_pixel
+                    )
+                except ValueError as exc:
+                    self.cm_per_pixel = None
+                    self.calibration_mode = False
+                    self._update_calibration_status(error=str(exc))
+                    self.set_status(
+                        "تعذر حساب الطول؛ أعد معايرة المسطرة.", "red"
+                    )
+            detections.append(detection)
         return detections
 
     # ============ Snapshots log ============
@@ -671,6 +707,7 @@ class App:
         self.ruler_points = []
         self.cm_per_pixel = None
         self.calibration_mode = False
+        self._update_calibration_status()
         self.latest_source_frame = img.copy()
         self.set_status("🔎 جاري تحليل الصورة...", "blue")
         self.show_on_label(self.lbl_orig_img, img)
@@ -705,6 +742,7 @@ class App:
         self.ruler_points = []
         self.cm_per_pixel = None
         self.calibration_mode = False
+        self._update_calibration_status()
         self.frame_count = 0
         self.next_capture_allowed_at = 0
 
