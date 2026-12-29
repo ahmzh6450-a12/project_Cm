@@ -13,3 +13,10 @@ runs/
 ~$*
 .DS_Store
 Thumbs.db
+
+# Local app settings & build artifacts
+settings.json
+build/
+dist/
+*.spec
+.github/modernize/
