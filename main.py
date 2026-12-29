@@ -1,62 +1,64 @@
 import csv
-import logging
 import math
 from pathlib import Path
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-import arabic_reshaper
-from bidi.algorithm import get_display
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageTk
 from ultralytics import YOLO
 
-from exporter import export_detections_csv, save_annotated_image
+from camera_utils import discover_cameras, open_camera_capture
+from exporter import (
+    auto_save_snapshot,
+    export_all_snapshots_csv,
+    export_detections_csv,
+    save_annotated_image,
+)
 from labels_ar import ARABIC_LABELS, is_noise_label, translate_label
+from renderer import (
+    annotate_with_labels,
+    load_ui_font,
+    pick_font_path as _pick_font_path,
+    prepare_arabic,
+    render_source_overlay,
+)
 from ruler_measure import (
     auto_detect_ruler_points,
     bounding_box_length_cm,
     centimeters_per_pixel,
     oriented_object_length_cm,
+    point_to_point_distance_cm,
 )
 from settings_store import AppSettings, load_settings, save_settings
+from telemetry import configure_observability, log_event
 
-# Keep backward-compatible symbol name
+# Backward-compatible module symbols
 arabic_labels = ARABIC_LABELS
 
 PROJECT_DIR = Path(__file__).resolve().parent
-MODEL_PATH = PROJECT_DIR / "best.pt"
-SETTINGS_PATH = PROJECT_DIR / "settings.json"
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", PROJECT_DIR))
+APP_DATA_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else PROJECT_DIR
+)
+MODEL_PATH = BUNDLE_DIR / "best.pt"
+SETTINGS_PATH = APP_DATA_DIR / "settings.json"
+EXPORTS_DIR = APP_DATA_DIR / "exports"
+
 CONF = 0.25
 DEFAULT_RULER_LENGTH_CM = 30.0
-LOGGER = logging.getLogger(__name__)
-
-FONT_CANDIDATES = [
-    str(PROJECT_DIR / "assets" / "fonts" / "tahoma.ttf"),
-    r"C:\Windows\Fonts\tahoma.ttf",
-    r"C:\Windows\Fonts\arial.ttf",
-    r"C:\Windows\Fonts\trado.ttf",
-]
-FONT_SIZE = 22
-
 CAPTURE_COOLDOWN_MS = 1200
 INFER_EVERY_N_FRAMES = 2
 MAX_LOG_ITEMS = 50
 
 
 def pick_font_path():
-    for path in FONT_CANDIDATES:
-        if Path(path).is_file():
-            return path
-    return None
-
-
-def prepare_arabic(text: str) -> str:
-    reshaped = arabic_reshaper.reshape(text)
-    return get_display(reshaped)
+    return _pick_font_path(BUNDLE_DIR)
 
 
 def _metric_columns_from_row(row):
@@ -78,13 +80,10 @@ def _metric_columns_from_row(row):
 
 def try_read_training_map():
     candidates = []
-    runs_base = PROJECT_DIR / "runs" / "detect"
-    if runs_base.is_dir():
-        candidates.extend(runs_base.rglob("results.csv"))
-
-    artifacts_base = PROJECT_DIR / "training_artifacts"
-    if artifacts_base.is_dir():
-        candidates.extend(artifacts_base.glob("*.csv"))
+    for base in (PROJECT_DIR / "runs" / "detect", BUNDLE_DIR / "training_artifacts"):
+        if base.is_dir():
+            pattern = "results.csv" if base.name == "detect" else "*.csv"
+            candidates.extend(base.rglob(pattern) if pattern == "results.csv" else base.glob(pattern))
 
     if not candidates:
         return None
@@ -99,101 +98,21 @@ def try_read_training_map():
                 return None
             out = _metric_columns_from_row(rows[-1])
         return out if out else None
-    except (OSError, csv.Error, UnicodeError) as exc:
-        LOGGER.warning("Could not read training metrics from %s: %s", results_path, exc)
+    except (OSError, csv.Error, UnicodeError):
         return None
-
-
-def _draw_text_badge(draw, anchor_x, box_y1, box_y2, lines, font, img_w, img_h):
-    """Draw a dark high-contrast badge behind label text, clamped inside image bounds."""
-    if not lines:
-        return
-
-    padding_x = 8
-    padding_y = 5
-    line_gap = 4
-
-    line_sizes = []
-    for text, _color in lines:
-        bbox = draw.textbbox((0, 0), text, font=font)
-        line_w = max(1, bbox[2] - bbox[0])
-        line_h = max(FONT_SIZE, bbox[3] - bbox[1])
-        line_sizes.append((line_w, line_h))
-
-    badge_w = max(w for w, _ in line_sizes) + padding_x * 2
-    badge_h = sum(h for _, h in line_sizes) + line_gap * (len(lines) - 1) + padding_y * 2
-
-    bx1 = max(2, min(anchor_x, max(2, img_w - badge_w - 2)))
-    if box_y1 - badge_h - 4 >= 2:
-        by1 = box_y1 - badge_h - 4
-    elif box_y2 + badge_h + 4 <= img_h - 2:
-        by1 = box_y2 + 4
-    else:
-        by1 = max(2, min(box_y1 + 4, max(2, img_h - badge_h - 2)))
-
-    bx2 = min(img_w - 2, bx1 + badge_w)
-    by2 = min(img_h - 2, by1 + badge_h)
-
-    draw.rectangle((bx1, by1, bx2, by2), fill=(18, 24, 34), outline=(22, 163, 74), width=2)
-
-    cursor_y = by1 + padding_y
-    for (text, color), (_lw, lh) in zip(lines, line_sizes):
-        draw.text((bx1 + padding_x, cursor_y), text, font=font, fill=color)
-        cursor_y += lh + line_gap
-
-
-def annotate_with_labels(frame_bgr, detections, font):
-    out = frame_bgr.copy()
-    img_h, img_w = out.shape[:2]
-
-    for det in detections:
-        x1, y1, x2, y2 = det["x1"], det["y1"], det["x2"], det["y2"]
-        cv2.rectangle(out, (x1, y1), (x2, y2), (34, 197, 94), 2)
-
-        rotated_box = det.get("rotated_box")
-        if rotated_box and len(rotated_box) == 4:
-            pts = np.array(rotated_box, dtype=np.int32).reshape((-1, 1, 2))
-            cv2.polylines(out, [pts], isClosed=True, color=(255, 191, 0), thickness=2)
-
-    rgb = cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
-    img_pil = Image.fromarray(rgb)
-    draw = ImageDraw.Draw(img_pil)
-
-    for det in detections:
-        x1, y1, y2 = det["x1"], det["y1"], det["y2"]
-        ar_text = prepare_arabic(str(det["ar_label"]))
-        en_text = f"{det['eng_label']} ({det['conf'] * 100:.1f}%)"
-
-        lines = [
-            (ar_text, (255, 255, 255)),
-            (en_text, (203, 213, 225)),
-        ]
-        if "length_cm" in det:
-            method_tag = "مائل" if det.get("measure_method") == "oriented" else "صندوق"
-            length_text = prepare_arabic(f"{det['length_cm']:.1f} سم ({method_tag})")
-            lines.append((length_text, (56, 239, 178)))
-
-        _draw_text_badge(draw, x1, y1, y2, lines, font, img_w, img_h)
-
-    return cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
 
 
 class App:
     def __init__(self, root):
         self.root = root
         self.root.title("قياس الأدوات بالمسطرة")
-        self.root.geometry("1480x920")
-        self.root.minsize(1160, 740)
+        self.root.geometry("1500x930")
+        self.root.minsize(1180, 750)
 
+        self.logger, self.session_id = configure_observability(APP_DATA_DIR)
         self.settings = load_settings(SETTINGS_PATH)
         self.model = None
-
-        font_path = pick_font_path()
-        self.font = (
-            ImageFont.truetype(font_path, FONT_SIZE)
-            if font_path
-            else ImageFont.load_default()
-        )
+        self.font = load_ui_font(BUNDLE_DIR)
 
         self.camera_running = False
         self.camera_starting = False
@@ -213,14 +132,14 @@ class App:
         self.conf_var = tk.DoubleVar(value=self.settings.confidence)
         self.camera_index_var = tk.StringVar(value=str(self.settings.camera_index))
         self.measure_mode_var = tk.StringVar(value=self.settings.measurement_mode)
-        self.filter_noise_var = tk.BooleanVar(
-            value=self.settings.filter_noise_classes
-        )
-        self.keep_calibration_var = tk.BooleanVar(
-            value=self.settings.keep_calibration
-        )
+        self.filter_noise_var = tk.BooleanVar(value=self.settings.filter_noise_classes)
+        self.keep_calibration_var = tk.BooleanVar(value=self.settings.keep_calibration)
+        self.auto_save_var = tk.BooleanVar(value=self.settings.auto_save_snapshots)
 
         self.ruler_points = []
+        self.manual_points = []
+        self.manual_distance_cm = None
+        self.manual_measure_mode = False
         self.cm_per_pixel = None
         self.calibration_mode = False
         self.calibration_frame_size = None
@@ -239,15 +158,19 @@ class App:
         self.build_ui()
         self.root.bind_all("<KeyPress-r>", self.handle_recalibration_key)
         self.root.bind_all("<KeyPress-R>", self.handle_recalibration_key)
+        self.root.bind_all("<KeyPress-m>", self.handle_manual_measure_key)
+        self.root.bind_all("<KeyPress-M>", self.handle_manual_measure_key)
         self.root.bind_all("<Escape>", self.handle_escape_key)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
+        log_event(self.logger, "info", "app_started", session_id=self.session_id)
         self.training_map = try_read_training_map()
         self.update_accuracy_label()
         self.set_status("جارٍ تحميل نموذج الكشف…", "blue")
         self._update_calibration_status()
         self._update_controls()
         self._load_model_async()
+        self._probe_cameras_async(silent=True)
         self.poll_after_id = self.root.after(40, self._poll_background_results)
 
     def build_ui(self):
@@ -285,11 +208,11 @@ class App:
             ],
             foreground=[("disabled", "#667085"), ("!disabled", "white")],
         )
-        style.configure("Secondary.TButton", font=("Segoe UI", 9), padding=(9, 7))
+        style.configure("Secondary.TButton", font=("Segoe UI", 9), padding=(8, 6))
         style.configure(
             "Danger.TButton",
             font=("Segoe UI", 9, "bold"),
-            padding=(9, 7),
+            padding=(8, 6),
             foreground=self.colors["danger"],
         )
         style.configure(
@@ -320,7 +243,7 @@ class App:
         ).pack(anchor="w")
         tk.Label(
             title_block,
-            text="كشف العدد والأدوات وحساب أطوالها بدقة مع دعم القياس المائل والتصدير",
+            text="كشف العدد والأدوات · قياس مائل ويدوي حر · تصدير وتقارير",
             font=("Segoe UI", 9),
             fg=self.colors["muted"],
             bg=self.colors["background"],
@@ -334,7 +257,7 @@ class App:
         )
         self.lbl_accuracy.pack(side="right", anchor="e", padx=5)
 
-        # Toolbar 1: Source & Inference Settings
+        # Toolbar 1: Source & Camera Controls
         toolbar = tk.Frame(
             self.root,
             bg=self.colors["surface"],
@@ -346,34 +269,22 @@ class App:
         controls.pack(side="left", padx=10, pady=7)
 
         self.upload_button = ttk.Button(
-            controls,
-            text="تحميل صورة",
-            command=self.upload_image,
-            style="Primary.TButton",
+            controls, text="تحميل صورة", command=self.upload_image, style="Primary.TButton"
         )
         self.upload_button.pack(side="left", padx=(0, 5))
 
         self.start_camera_button = ttk.Button(
-            controls,
-            text="تشغيل الكاميرا",
-            command=self.start_camera,
-            style="Secondary.TButton",
+            controls, text="تشغيل الكاميرا", command=self.start_camera, style="Secondary.TButton"
         )
         self.start_camera_button.pack(side="left", padx=4)
 
         self.freeze_camera_button = ttk.Button(
-            controls,
-            text="تجميد البث",
-            command=self.toggle_camera_freeze,
-            style="Secondary.TButton",
+            controls, text="تجميد البث", command=self.toggle_camera_freeze, style="Secondary.TButton"
         )
         self.freeze_camera_button.pack(side="left", padx=4)
 
         self.stop_camera_button = ttk.Button(
-            controls,
-            text="إيقاف الكاميرا",
-            command=self.stop_camera,
-            style="Danger.TButton",
+            controls, text="إيقاف الكاميرا", command=self.stop_camera, style="Danger.TButton"
         )
         self.stop_camera_button.pack(side="left", padx=4)
 
@@ -383,7 +294,7 @@ class App:
             font=("Segoe UI", 9, "bold"),
             fg=self.colors["text"],
             bg=self.colors["surface"],
-        ).pack(side="left", padx=(10, 3))
+        ).pack(side="left", padx=(8, 3))
         self.camera_combo = ttk.Combobox(
             controls,
             textvariable=self.camera_index_var,
@@ -391,7 +302,15 @@ class App:
             width=3,
             state="readonly",
         )
-        self.camera_combo.pack(side="left", padx=(0, 8))
+        self.camera_combo.pack(side="left", padx=(0, 3))
+
+        self.probe_camera_button = ttk.Button(
+            controls,
+            text="فحص",
+            command=lambda: self._probe_cameras_async(silent=False),
+            style="Secondary.TButton",
+        )
+        self.probe_camera_button.pack(side="left", padx=(0, 8))
 
         tk.Label(
             controls,
@@ -399,13 +318,13 @@ class App:
             font=("Segoe UI", 9, "bold"),
             fg=self.colors["text"],
             bg=self.colors["surface"],
-        ).pack(side="left", padx=(6, 3))
+        ).pack(side="left", padx=(4, 3))
         self.conf_scale = ttk.Scale(
             controls,
             from_=0.10,
             to=0.90,
             variable=self.conf_var,
-            length=110,
+            length=105,
             command=self._on_confidence_changed,
         )
         self.conf_scale.pack(side="left", padx=2)
@@ -417,13 +336,10 @@ class App:
             bg=self.colors["surface"],
             width=4,
         )
-        self.lbl_conf_value.pack(side="left", padx=(2, 8))
+        self.lbl_conf_value.pack(side="left", padx=(2, 6))
 
         self.retry_model_button = ttk.Button(
-            controls,
-            text="إعادة تحميل النموذج",
-            command=self._load_model_async,
-            style="Secondary.TButton",
+            controls, text="إعادة تحميل النموذج", command=self._load_model_async, style="Secondary.TButton"
         )
         self.retry_model_button.pack(side="left", padx=4)
 
@@ -438,7 +354,7 @@ class App:
         )
         self.lbl_status.pack(side="right", fill="x", expand=True, padx=12)
 
-        # Toolbar 2: Calibration & Measurement Options
+        # Toolbar 2: Calibration, Manual Tape & Options
         ruler_controls = tk.Frame(
             self.root,
             bg=self.colors["surface"],
@@ -449,7 +365,7 @@ class App:
 
         tk.Label(
             ruler_controls,
-            text="طول المسطرة المرجعي",
+            text="المسطرة:",
             font=("Segoe UI", 9, "bold"),
             fg=self.colors["text"],
             bg=self.colors["surface"],
@@ -457,72 +373,54 @@ class App:
         self.reference_length_entry = tk.Entry(
             ruler_controls,
             textvariable=self.reference_length_var,
-            width=7,
+            width=6,
             font=("Segoe UI", 9),
             relief="solid",
             bd=1,
         )
-        self.reference_length_entry.pack(side="left", padx=3, ipady=3)
+        self.reference_length_entry.pack(side="left", padx=2, ipady=3)
         tk.Label(
-            ruler_controls,
-            text="سم",
-            font=("Segoe UI", 9),
-            fg=self.colors["muted"],
-            bg=self.colors["surface"],
-        ).pack(side="left", padx=(0, 8))
+            ruler_controls, text="سم", font=("Segoe UI", 9), fg=self.colors["muted"], bg=self.colors["surface"]
+        ).pack(side="left", padx=(0, 6))
 
         self.calibrate_button = ttk.Button(
-            ruler_controls,
-            text="ابدأ المعايرة",
-            command=self.begin_ruler_calibration,
-            style="Secondary.TButton",
+            ruler_controls, text="ابدأ المعايرة", command=self.begin_ruler_calibration, style="Secondary.TButton"
         )
-        self.calibrate_button.pack(side="left", padx=3, pady=5)
+        self.calibrate_button.pack(side="left", padx=2, pady=5)
 
         self.auto_calibrate_button = ttk.Button(
-            ruler_controls,
-            text="معايرة تلقائية (مسطرة)",
-            command=self.auto_calibrate_from_ruler,
-            style="Secondary.TButton",
+            ruler_controls, text="تلقائي (مسطرة)", command=self.auto_calibrate_from_ruler, style="Secondary.TButton"
         )
-        self.auto_calibrate_button.pack(side="left", padx=3, pady=5)
+        self.auto_calibrate_button.pack(side="left", padx=2, pady=5)
+
+        self.manual_measure_button = ttk.Button(
+            ruler_controls, text="قياس يدوي (M)", command=self.begin_manual_measure, style="Secondary.TButton"
+        )
+        self.manual_measure_button.pack(side="left", padx=2, pady=5)
 
         self.apply_length_button = ttk.Button(
-            ruler_controls,
-            text="تطبيق الطول",
-            command=self.apply_reference_length,
-            style="Secondary.TButton",
+            ruler_controls, text="تطبيق الطول", command=self.apply_reference_length, style="Secondary.TButton"
         )
-        self.apply_length_button.pack(side="left", padx=3, pady=5)
+        self.apply_length_button.pack(side="left", padx=2, pady=5)
 
-        self.cancel_calibrate_button = ttk.Button(
-            ruler_controls,
-            text="إلغاء",
-            command=self.cancel_calibration,
-            style="Secondary.TButton",
+        self.cancel_mode_button = ttk.Button(
+            ruler_controls, text="إلغاء", command=self.cancel_active_pointer_mode, style="Secondary.TButton"
         )
-        self.cancel_calibrate_button.pack(side="left", padx=3, pady=5)
+        self.cancel_mode_button.pack(side="left", padx=2, pady=5)
 
         tk.Label(
-            ruler_controls,
-            text="القياس:",
-            font=("Segoe UI", 9, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["surface"],
-        ).pack(side="left", padx=(10, 3))
+            ruler_controls, text="الوضع:", font=("Segoe UI", 9, "bold"), fg=self.colors["text"], bg=self.colors["surface"]
+        ).pack(side="left", padx=(8, 2))
         self.measure_mode_combo = ttk.Combobox(
-            ruler_controls,
-            values=["ذكي للمائل", "صندوق الكشف"],
-            width=12,
-            state="readonly",
+            ruler_controls, values=["ذكي للمائل", "صندوق الكشف"], width=11, state="readonly"
         )
         self.measure_mode_combo.set(
             "ذكي للمائل" if self.measure_mode_var.get() == "oriented" else "صندوق الكشف"
         )
         self.measure_mode_combo.bind("<<ComboboxSelected>>", self._on_measure_mode_changed)
-        self.measure_mode_combo.pack(side="left", padx=3)
+        self.measure_mode_combo.pack(side="left", padx=2)
 
-        self.filter_noise_check = tk.Checkbutton(
+        tk.Checkbutton(
             ruler_controls,
             text="تجاهل (0/1)",
             variable=self.filter_noise_var,
@@ -530,10 +428,9 @@ class App:
             bg=self.colors["surface"],
             fg=self.colors["text"],
             font=("Segoe UI", 9),
-        )
-        self.filter_noise_check.pack(side="left", padx=6)
+        ).pack(side="left", padx=4)
 
-        self.keep_calibration_check = tk.Checkbutton(
+        tk.Checkbutton(
             ruler_controls,
             text="حفظ المعايرة",
             variable=self.keep_calibration_var,
@@ -541,12 +438,21 @@ class App:
             bg=self.colors["surface"],
             fg=self.colors["text"],
             font=("Segoe UI", 9),
-        )
-        self.keep_calibration_check.pack(side="left", padx=4)
+        ).pack(side="left", padx=3)
+
+        tk.Checkbutton(
+            ruler_controls,
+            text="حفظ تلقائي",
+            variable=self.auto_save_var,
+            command=self._persist_settings,
+            bg=self.colors["surface"],
+            fg=self.colors["text"],
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=3)
 
         self.lbl_calibration = tk.Label(
             ruler_controls,
-            text="المعايرة: غير معاير — الأطوال غير متاحة",
+            text="المعايرة: غير معاير",
             font=("Segoe UI", 9, "bold"),
             fg=self.colors["danger"],
             bg=self.colors["surface"],
@@ -562,7 +468,7 @@ class App:
 
         original_card = tk.LabelFrame(
             preview_area,
-            text="المعاينة (انقر نقطتين على المسطرة للمعايرة · R لإعادة المعايرة)",
+            text="المعاينة (R للمعايرة · M للقياس اليدوي بين نقطتين · Esc للإلغاء)",
             font=("Segoe UI", 9, "bold"),
             fg=self.colors["text"],
             bg=self.colors["surface"],
@@ -579,7 +485,7 @@ class App:
             anchor="nw",
         )
         self.lbl_orig_img.pack(fill="both", expand=True)
-        self.lbl_orig_img.bind("<Button-1>", self.on_calibration_click)
+        self.lbl_orig_img.bind("<Button-1>", self.on_preview_click)
 
         result_card = tk.LabelFrame(
             preview_area,
@@ -605,7 +511,7 @@ class App:
         info_panel = tk.Frame(
             workspace,
             bg=self.colors["surface"],
-            width=450,
+            width=460,
             highlightbackground=self.colors["border"],
             highlightthickness=1,
         )
@@ -614,7 +520,7 @@ class App:
 
         tk.Label(
             info_panel,
-            text="الأجسام المكتشفة",
+            text="الأجسام المكتشفة والقياسات",
             font=("Segoe UI", 11, "bold"),
             fg=self.colors["text"],
             bg=self.colors["surface"],
@@ -626,49 +532,46 @@ class App:
             fg=self.colors["muted"],
             bg=self.colors["surface"],
             anchor="w",
-            wraplength=415,
+            wraplength=425,
         )
         self.lbl_summary.pack(fill="x", padx=12, pady=(0, 6))
 
         export_bar = tk.Frame(info_panel, bg=self.colors["surface"])
         export_bar.pack(fill="x", padx=10, pady=(0, 8))
         self.save_image_button = ttk.Button(
-            export_bar,
-            text="حفظ الصورة",
-            command=self.save_current_image,
-            style="Secondary.TButton",
+            export_bar, text="حفظ الصورة", command=self.save_current_image, style="Secondary.TButton"
         )
-        self.save_image_button.pack(side="left", padx=(0, 5))
+        self.save_image_button.pack(side="left", padx=(0, 4))
         self.export_csv_button = ttk.Button(
-            export_bar,
-            text="تصدير CSV",
-            command=self.export_current_csv,
-            style="Secondary.TButton",
+            export_bar, text="تصدير CSV", command=self.export_current_csv, style="Secondary.TButton"
         )
-        self.export_csv_button.pack(side="left", padx=4)
+        self.export_csv_button.pack(side="left", padx=3)
+        self.export_batch_button = ttk.Button(
+            export_bar, text="تصدير السجل", command=self.export_batch_csv, style="Secondary.TButton"
+        )
+        self.export_batch_button.pack(side="left", padx=3)
         self.clear_history_button = ttk.Button(
-            export_bar,
-            text="مسح السجل",
-            command=self.clear_snapshots,
-            style="Secondary.TButton",
+            export_bar, text="مسح السجل", command=self.clear_snapshots, style="Secondary.TButton"
         )
         self.clear_history_button.pack(side="right")
 
         table_frame = tk.Frame(info_panel, bg=self.colors["surface"])
         table_frame.pack(fill="x", padx=8)
         columns = ("arabic", "english", "conf", "length", "method", "x1", "y1", "x2", "y2")
-        self.tree = ttk.Treeview(
-            table_frame, columns=columns, show="headings", height=9
-        )
-        self.tree.heading("arabic", text="الاسم بالعربي")
-        self.tree.heading("english", text="الاسم بالإنجليزي")
-        self.tree.heading("conf", text="الثقة %")
-        self.tree.heading("length", text="الطول سم")
-        self.tree.heading("method", text="الطريقة")
-        self.tree.heading("x1", text="x1")
-        self.tree.heading("y1", text="y1")
-        self.tree.heading("x2", text="x2")
-        self.tree.heading("y2", text="y2")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=9)
+        headings = {
+            "arabic": "الاسم بالعربي",
+            "english": "الاسم بالإنجليزي",
+            "conf": "الثقة %",
+            "length": "الطول سم",
+            "method": "الطريقة",
+            "x1": "x1",
+            "y1": "y1",
+            "x2": "x2",
+            "y2": "y2",
+        }
+        for col, title in headings.items():
+            self.tree.heading(col, text=title)
 
         self.tree.column("arabic", width=118, minwidth=95)
         self.tree.column("english", width=115, minwidth=90)
@@ -678,16 +581,9 @@ class App:
         for col in ("x1", "y1", "x2", "y2"):
             self.tree.column(col, width=32, minwidth=28)
 
-        vertical_scroll = ttk.Scrollbar(
-            table_frame, orient="vertical", command=self.tree.yview
-        )
-        horizontal_scroll = ttk.Scrollbar(
-            table_frame, orient="horizontal", command=self.tree.xview
-        )
-        self.tree.configure(
-            yscrollcommand=vertical_scroll.set,
-            xscrollcommand=horizontal_scroll.set,
-        )
+        vertical_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        horizontal_scroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vertical_scroll.set, xscrollcommand=horizontal_scroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         vertical_scroll.grid(row=0, column=1, sticky="ns")
         horizontal_scroll.grid(row=1, column=0, sticky="ew")
@@ -704,11 +600,7 @@ class App:
             bg=self.colors["surface"],
         ).pack(side="left")
         self.lbl_snapshot_count = tk.Label(
-            history_header,
-            text="0",
-            font=("Segoe UI", 9),
-            fg=self.colors["muted"],
-            bg=self.colors["surface"],
+            history_header, text="0", font=("Segoe UI", 9), fg=self.colors["muted"], bg=self.colors["surface"]
         )
         self.lbl_snapshot_count.pack(side="right")
 
@@ -722,9 +614,7 @@ class App:
             bd=1,
             selectbackground=self.colors["primary"],
         )
-        history_scroll = ttk.Scrollbar(
-            history_frame, orient="vertical", command=self.list_log.yview
-        )
+        history_scroll = ttk.Scrollbar(history_frame, orient="vertical", command=self.list_log.yview)
         self.list_log.configure(yscrollcommand=history_scroll.set)
         self.list_log.pack(side="left", fill="both", expand=True)
         history_scroll.pack(side="right", fill="y")
@@ -753,6 +643,7 @@ class App:
             measurement_mode=self.measure_mode_var.get(),
             filter_noise_classes=bool(self.filter_noise_var.get()),
             keep_calibration=keep,
+            auto_save_snapshots=bool(self.auto_save_var.get()),
             saved_cm_per_pixel=self.cm_per_pixel if keep else None,
             saved_frame_size=(
                 list(self.calibration_frame_size)
@@ -784,7 +675,11 @@ class App:
     def _apply_live_option_change(self):
         self.conf_debounce_id = None
         self._persist_settings()
-        if self.latest_source_frame is not None and not self.camera_running and not self.calibration_mode:
+        if (
+            self.latest_source_frame is not None
+            and not self.camera_running
+            and not self.calibration_mode
+        ):
             self._refresh_static_measurement()
 
     def set_status(self, txt, color="blue"):
@@ -810,9 +705,7 @@ class App:
     def _update_controls(self):
         ready = self.model is not None
         idle = not self.worker_busy
-        thread_alive = (
-            self.camera_thread is not None and self.camera_thread.is_alive()
-        )
+        thread_alive = self.camera_thread is not None and self.camera_thread.is_alive()
         has_frame = self.latest_source_frame is not None
 
         self.upload_button.configure(state="normal" if ready and idle else "disabled")
@@ -837,20 +730,25 @@ class App:
         self.camera_combo.configure(
             state="disabled" if self.camera_running or self.camera_starting else "readonly"
         )
+        self.probe_camera_button.configure(
+            state="disabled" if self.camera_running or self.camera_starting else "normal"
+        )
         self.retry_model_button.configure(
             state="normal" if self.model is None and idle else "disabled"
         )
 
-        # Calibration stays accessible even while camera inference runs in background.
         calib_state = "normal" if ready and has_frame else "disabled"
         self.reference_length_entry.configure(state=calib_state)
         self.calibrate_button.configure(state=calib_state)
         self.auto_calibrate_button.configure(
             state="normal" if ready and has_frame and (idle or self.camera_running) else "disabled"
         )
+        self.manual_measure_button.configure(
+            state="normal" if ready and has_frame and self.cm_per_pixel is not None else "disabled"
+        )
         self.apply_length_button.configure(state=calib_state)
-        self.cancel_calibrate_button.configure(
-            state="normal" if self.calibration_mode else "disabled"
+        self.cancel_mode_button.configure(
+            state="normal" if (self.calibration_mode or self.manual_measure_mode) else "disabled"
         )
 
         self.save_image_button.configure(
@@ -859,9 +757,24 @@ class App:
         self.export_csv_button.configure(
             state="normal" if bool(self.latest_detections) else "disabled"
         )
+        self.export_batch_button.configure(
+            state="normal" if bool(self.snapshots) else "disabled"
+        )
         self.clear_history_button.configure(
             state="normal" if bool(self.snapshots) else "disabled"
         )
+
+    def _probe_cameras_async(self, silent=True):
+        if self.camera_running or self.camera_starting:
+            return
+        if not silent:
+            self.set_status("جارٍ البحث عن الكاميرات المتصلة…", "blue")
+
+        def probe():
+            found = discover_cameras(4)
+            self.background_results.put(("camera_probe", self.request_id, (found, silent), None))
+
+        threading.Thread(target=probe, name="camera-probe", daemon=True).start()
 
     def _load_model_async(self):
         if self.worker_busy or self.model is not None:
@@ -875,11 +788,18 @@ class App:
             try:
                 model = YOLO(str(MODEL_PATH))
             except Exception as exc:
-                LOGGER.exception("Failed to load model from %s", MODEL_PATH)
+                log_event(
+                    self.logger,
+                    "error",
+                    "model_load_failed",
+                    session_id=self.session_id,
+                    error=type(exc).__name__,
+                )
                 self.background_results.put(
                     ("model", request_id, None, f"{type(exc).__name__}: {exc}")
                 )
             else:
+                log_event(self.logger, "info", "model_loaded", session_id=self.session_id)
                 self.background_results.put(("model", request_id, model, None))
 
         threading.Thread(target=load_model, name="model-loader", daemon=True).start()
@@ -894,16 +814,15 @@ class App:
             cap = None
             opened = False
             try:
-                cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-                if not cap.isOpened():
-                    cap.release()
-                    cap = cv2.VideoCapture(camera_index, cv2.CAP_MSMF)
-                if not cap.isOpened():
-                    cap.release()
-                    cap = cv2.VideoCapture(camera_index)
-                if not cap.isOpened():
-                    cap.release()
-                    cap = None
+                cap = open_camera_capture(camera_index)
+                if cap is None:
+                    log_event(
+                        self.logger,
+                        "warning",
+                        "camera_open_failed",
+                        session_id=self.session_id,
+                        camera_index=camera_index,
+                    )
                     self.background_results.put(
                         (
                             "camera_open",
@@ -916,22 +835,30 @@ class App:
                 opened = True
                 if self.closing:
                     return
+                log_event(
+                    self.logger,
+                    "info",
+                    "camera_opened",
+                    session_id=self.session_id,
+                    camera_index=camera_index,
+                )
                 self.background_results.put(("camera_open", request_id, True, None))
                 while not self.closing and request_id == self.request_id:
                     ret, frame = cap.read()
                     if not ret:
                         self.background_results.put(
-                            (
-                                "camera_error",
-                                request_id,
-                                None,
-                                "تعذر قراءة إطار من الكاميرا.",
-                            )
+                            ("camera_error", request_id, None, "تعذر قراءة إطار من الكاميرا.")
                         )
                         return
                     self._queue_camera_frame(request_id, frame)
             except Exception as exc:
-                LOGGER.exception("Failed to initialize camera")
+                log_event(
+                    self.logger,
+                    "error",
+                    "camera_exception",
+                    session_id=self.session_id,
+                    error=type(exc).__name__,
+                )
                 if self.closing:
                     return
                 task = "camera_error" if opened else "camera_open"
@@ -943,7 +870,7 @@ class App:
                     try:
                         cap.release()
                     except cv2.error:
-                        LOGGER.exception("Failed to release camera")
+                        pass
 
         self.camera_thread = threading.Thread(
             target=open_camera, name="camera-capture", daemon=True
@@ -958,6 +885,11 @@ class App:
                 break
         self.camera_frames.put_nowait((request_id, frame))
 
+    def _manual_line_payload(self):
+        if len(self.manual_points) == 2 and self.manual_distance_cm is not None:
+            return (self.manual_points[0], self.manual_points[1], self.manual_distance_cm)
+        return None
+
     def _start_analysis(self, frame, source, save_snapshot=True, auto_calibrate=False):
         if self.worker_busy or self.model is None:
             return False
@@ -970,6 +902,7 @@ class App:
         measure_mode = self.measure_mode_var.get()
         filter_noise = bool(self.filter_noise_var.get())
         scale = self.cm_per_pixel
+        manual_line = self._manual_line_payload()
         self._update_controls()
         status = "جارٍ تحليل الصورة…" if source == "image" else "جارٍ تحليل بث الكاميرا…"
         self.set_status(status, "blue")
@@ -983,7 +916,9 @@ class App:
                     measure_mode=measure_mode,
                     filter_noise=filter_noise,
                 )
-                annotated = annotate_with_labels(frame_copy, detections, self.font)
+                annotated = annotate_with_labels(
+                    frame_copy, detections, self.font, manual_line=manual_line
+                )
                 result = {
                     "frame": frame_copy,
                     "annotated": annotated,
@@ -994,7 +929,13 @@ class App:
                     "auto_calibrate": auto_calibrate,
                 }
             except Exception as exc:
-                LOGGER.exception("Image analysis failed")
+                log_event(
+                    self.logger,
+                    "error",
+                    "analysis_failed",
+                    session_id=self.session_id,
+                    error=type(exc).__name__,
+                )
                 result = None
                 error = f"{type(exc).__name__}: {exc}"
             else:
@@ -1010,6 +951,24 @@ class App:
         try:
             task, request_id, result, error = self.background_results.get_nowait()
         except queue.Empty:
+            self._update_controls()
+            self.poll_after_id = self.root.after(40, self._poll_background_results)
+            return
+
+        if task == "camera_probe":
+            found, silent = result
+            if not (self.camera_running or self.camera_starting):
+                values = [str(i) for i in found] if found else ["0", "1", "2", "3"]
+                self.camera_combo.configure(values=values)
+                if found and self.camera_index_var.get() not in values:
+                    self.camera_index_var.set(values[0])
+                if not silent:
+                    msg = (
+                        f"الكاميرات المتاحة: {', '.join(values)}"
+                        if found
+                        else "لم يتم العثور على كاميرا متصلة."
+                    )
+                    self.set_status(msg, "green" if found else "orange")
             self._update_controls()
             self.poll_after_id = self.root.after(40, self._poll_background_results)
             return
@@ -1066,16 +1025,49 @@ class App:
         self.latest_annotated_frame = annotated
         self.latest_detections = detections
 
-        if source == "image" and not self.calibration_mode:
-            self._render_source_with_ruler_overlay(frame)
+        if source == "image" and not self.calibration_mode and not self.manual_measure_mode:
+            self._render_source_with_overlays(frame)
         self.show_on_label(self.lbl_result_img, annotated)
         self.fill_table(detections)
+
         if detections and result["save_snapshot"]:
             self.add_snapshot(frame, annotated, detections)
+            if self.auto_save_var.get():
+                try:
+                    ref_len = self._reference_length_cm()
+                except ValueError:
+                    ref_len = None
+                try:
+                    auto_save_snapshot(
+                        annotated,
+                        detections,
+                        EXPORTS_DIR,
+                        source_name=self.latest_source_name,
+                        reference_length_cm=ref_len,
+                        cm_per_pixel=self.cm_per_pixel,
+                    )
+                except OSError as exc:
+                    log_event(
+                        self.logger,
+                        "warning",
+                        "auto_save_failed",
+                        session_id=self.session_id,
+                        error=type(exc).__name__,
+                    )
 
         if result.get("auto_calibrate"):
             self._finish_auto_calibration_from_detections(frame, detections)
             return
+
+        log_event(
+            self.logger,
+            "info",
+            "inference_completed",
+            session_id=self.session_id,
+            source=source,
+            detections=len(detections),
+            calibrated=self.cm_per_pixel is not None,
+        )
 
         warnings = result["warnings"]
         if warnings:
@@ -1112,6 +1104,7 @@ class App:
                 self.background_results.get_nowait()
             except queue.Empty:
                 break
+        log_event(self.logger, "info", "app_closed", session_id=self.session_id)
         self.root.destroy()
 
     def clear_table(self):
@@ -1158,10 +1151,15 @@ class App:
             )
 
         avg = sum(confs) / len(confs)
+        manual_suffix = (
+            f" · قياس يدوي: {self.manual_distance_cm:.2f} سم"
+            if self.manual_distance_cm is not None
+            else ""
+        )
         self.lbl_summary.config(
             text=(
                 f"{len(detections)} كشف · ثقة متوسطة {avg:.1f}% · "
-                f"{measured_count} قياس بالسنتيمتر"
+                f"{measured_count} قياس بالسنتيمتر{manual_suffix}"
             )
         )
 
@@ -1200,28 +1198,15 @@ class App:
         label_widget.image = tk_img
         self.displayed_image_geometry[label_widget] = (source_size, img.size, offset)
 
-    def _render_source_with_ruler_overlay(self, frame_bgr):
-        preview = frame_bgr.copy()
-        for selected_point in self.ruler_points:
-            cv2.circle(preview, tuple(map(int, selected_point)), 6, (0, 255, 255), -1)
-        if len(self.ruler_points) == 2:
-            cv2.line(
-                preview,
-                tuple(map(int, self.ruler_points[0])),
-                tuple(map(int, self.ruler_points[1])),
-                (0, 255, 255),
-                2,
-            )
-        if self.calibration_mode:
-            cv2.putText(
-                preview,
-                "Click 2 points on ruler (ESC to cancel)",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.75,
-                (0, 255, 255),
-                2,
-            )
+    def _render_source_with_overlays(self, frame_bgr):
+        preview = render_source_overlay(
+            frame_bgr,
+            ruler_points=self.ruler_points,
+            calibration_mode=self.calibration_mode,
+            manual_points=self.manual_points,
+            manual_mode=self.manual_measure_mode,
+            manual_distance_cm=self.manual_distance_cm,
+        )
         self.show_on_label(self.lbl_orig_img, preview)
 
     def _reference_length_cm(self):
@@ -1241,10 +1226,10 @@ class App:
             text = "المعايرة: اختر نقطتين على المسطرة"
             color = self.colors["primary"]
         elif self.cm_per_pixel is None:
-            text = "المعايرة: غير معاير — الأطوال غير متاحة"
+            text = "المعايرة: غير معاير"
             color = self.colors["danger"]
         else:
-            text = f"المعايرة: جاهز ({self.cm_per_pixel:.4f} سم/بكسل)"
+            text = f"معاير ({self.cm_per_pixel:.4f} سم/بكسل)"
             color = self.colors["success"]
         self.lbl_calibration.config(text=text, fg=color)
 
@@ -1282,7 +1267,7 @@ class App:
         self.camera_frozen = not self.camera_frozen
         self.auto_frozen_for_calibration = False
         if self.camera_frozen:
-            self.set_status("تم تجميد بث الكاميرا — يمكنك المعايرة أو حفظ اللقطة.", "blue")
+            self.set_status("تم تجميد بث الكاميرا — يمكنك المعايرة أو القياس اليدوي.", "blue")
         else:
             self.set_status("تم استئناف بث الكاميرا.", "green")
         self._update_controls()
@@ -1301,27 +1286,46 @@ class App:
             self.camera_frozen = True
             self.auto_frozen_for_calibration = True
 
+        self.manual_measure_mode = False
         self.ruler_points = []
         self.cm_per_pixel = None
         self.calibration_mode = True
-        self._render_source_with_ruler_overlay(self.latest_source_frame)
+        self._render_source_with_overlays(self.latest_source_frame)
         self._update_calibration_status()
         self._update_controls()
-        self.set_status("انقر نقطتين على طرفي المسطرة في الصورة المعروضة (ESC للإلغاء).", "blue")
+        self.set_status("انقر نقطتين على طرفي المسطرة (Esc للإلغاء).", "blue")
 
-    def cancel_calibration(self):
-        if not self.calibration_mode:
+    def begin_manual_measure(self):
+        if self.latest_source_frame is None or self.cm_per_pixel is None:
+            self.set_status("عاير المسطرة أولاً قبل القياس اليدوي.", "orange")
+            return
+
+        if self.camera_running and not self.camera_frozen:
+            self.camera_frozen = True
+            self.auto_frozen_for_calibration = True
+
+        self.calibration_mode = False
+        self.manual_measure_mode = True
+        self.manual_points = []
+        self.manual_distance_cm = None
+        self._render_source_with_overlays(self.latest_source_frame)
+        self._update_controls()
+        self.set_status("القياس اليدوي: انقر نقطتين على الصورة لحساب المسافة (Esc للإلغاء).", "blue")
+
+    def cancel_active_pointer_mode(self):
+        if not (self.calibration_mode or self.manual_measure_mode):
             return
         self.calibration_mode = False
+        self.manual_measure_mode = False
         self.ruler_points = []
         if self.auto_frozen_for_calibration and self.camera_running:
             self.camera_frozen = False
         self.auto_frozen_for_calibration = False
         if self.latest_source_frame is not None:
-            self._render_source_with_ruler_overlay(self.latest_source_frame)
+            self._render_source_with_overlays(self.latest_source_frame)
         self._update_calibration_status()
         self._update_controls()
-        self.set_status("تم إلغاء المعايرة.", "orange")
+        self.set_status("تم إلغاء وضع النقر.", "orange")
 
     def auto_calibrate_from_ruler(self):
         if self.model is None or self.latest_source_frame is None:
@@ -1371,9 +1375,17 @@ class App:
         self.cm_per_pixel = scale
         self.calibration_frame_size = (w, h)
         self.calibration_mode = False
-        self._render_source_with_ruler_overlay(frame)
+        self._render_source_with_overlays(frame)
         self._update_calibration_status()
         self._persist_settings()
+        log_event(
+            self.logger,
+            "info",
+            "calibration_completed",
+            session_id=self.session_id,
+            mode="auto_ruler",
+            reference_length_cm=ref_len,
+        )
         self.set_status(f"تمت المعايرة التلقائية من المسطرة ({ref_len:g} سم).", "green")
         if not self.camera_running:
             self._refresh_static_measurement()
@@ -1409,19 +1421,22 @@ class App:
         self.begin_ruler_calibration()
         return "break"
 
+    def handle_manual_measure_key(self, event):
+        if event.widget is self.reference_length_entry:
+            return None
+        self.begin_manual_measure()
+        return "break"
+
     def handle_escape_key(self, _event):
-        if self.calibration_mode:
-            self.cancel_calibration()
+        if self.calibration_mode or self.manual_measure_mode:
+            self.cancel_active_pointer_mode()
             return "break"
         return None
 
-    def on_calibration_click(self, event):
-        if not self.calibration_mode or self.latest_source_frame is None:
-            return
+    def _event_to_source_point(self, event):
         geometry = self.displayed_image_geometry.get(self.lbl_orig_img)
         if geometry is None:
-            return
-
+            return None
         (source_width, source_height), (display_width, display_height), offset = geometry
         label_width = self.lbl_orig_img.winfo_width()
         label_height = self.lbl_orig_img.winfo_height()
@@ -1433,14 +1448,64 @@ class App:
         image_x = event.x - offset[0]
         image_y = event.y - offset[1]
         if not (0 <= image_x < display_width and 0 <= image_y < display_height):
-            return
-        point = (
+            return None
+        return (
             image_x * source_width / display_width,
             image_y * source_height / display_height,
         )
-        self.ruler_points.append(point)
-        self._render_source_with_ruler_overlay(self.latest_source_frame)
 
+    def on_preview_click(self, event):
+        if self.latest_source_frame is None:
+            return
+        if not (self.calibration_mode or self.manual_measure_mode):
+            return
+        point = self._event_to_source_point(event)
+        if point is None:
+            return
+
+        if self.manual_measure_mode:
+            self._handle_manual_click(point)
+            return
+        self._handle_calibration_click(point)
+
+    def _handle_manual_click(self, point):
+        self.manual_points.append(point)
+        self._render_source_with_overlays(self.latest_source_frame)
+        if len(self.manual_points) < 2:
+            self.set_status("تم اختيار نقطة البداية؛ انقر نقطة النهاية.", "blue")
+            return
+        try:
+            dist_cm = point_to_point_distance_cm(
+                self.manual_points[0], self.manual_points[1], self.cm_per_pixel
+            )
+        except ValueError as exc:
+            self.manual_points = []
+            self._render_source_with_overlays(self.latest_source_frame)
+            self.set_status(str(exc), "red")
+            return
+
+        self.manual_distance_cm = dist_cm
+        self.manual_measure_mode = False
+        if self.auto_frozen_for_calibration and self.camera_running:
+            self.camera_frozen = False
+        self.auto_frozen_for_calibration = False
+        self._render_source_with_overlays(self.latest_source_frame)
+        if self.latest_source_frame is not None:
+            annotated = annotate_with_labels(
+                self.latest_source_frame,
+                self.latest_detections,
+                self.font,
+                manual_line=self._manual_line_payload(),
+            )
+            self.latest_annotated_frame = annotated
+            self.show_on_label(self.lbl_result_img, annotated)
+        self.fill_table(self.latest_detections)
+        self._update_controls()
+        self.set_status(f"المسافة اليدوية المقاسة: {dist_cm:.2f} سم.", "green")
+
+    def _handle_calibration_click(self, point):
+        self.ruler_points.append(point)
+        self._render_source_with_overlays(self.latest_source_frame)
         if len(self.ruler_points) < 2:
             self._update_calibration_status()
             self.set_status("تم اختيار النقطة الأولى؛ انقر النقطة الثانية.", "blue")
@@ -1455,7 +1520,7 @@ class App:
             )
         except ValueError as exc:
             self.ruler_points = []
-            self._render_source_with_ruler_overlay(self.latest_source_frame)
+            self._render_source_with_overlays(self.latest_source_frame)
             self._update_calibration_status(error=str(exc))
             self.set_status(str(exc), "red")
             return
@@ -1470,6 +1535,14 @@ class App:
         self._update_calibration_status()
         self._persist_settings()
         self._update_controls()
+        log_event(
+            self.logger,
+            "info",
+            "calibration_completed",
+            session_id=self.session_id,
+            mode="manual_points",
+            reference_length_cm=ref_len,
+        )
         self.set_status(f"اكتملت المعايرة: {ref_len:g} سم.", "green")
 
         if self.camera_running:
@@ -1485,11 +1558,7 @@ class App:
         if self.worker_busy:
             self.request_id += 1
             self.worker_busy = False
-        self._start_analysis(
-            self.latest_source_frame,
-            "image",
-            save_snapshot=False,
-        )
+        self._start_analysis(self.latest_source_frame, "image", save_snapshot=False)
 
     def run_inference(
         self,
@@ -1520,15 +1589,13 @@ class App:
             if hide_noise and is_noise_label(eng_label):
                 continue
 
-            ar_label = translate_label(eng_label)
-
             detection = {
                 "x1": x1,
                 "y1": y1,
                 "x2": x2,
                 "y2": y2,
                 "eng_label": eng_label,
-                "ar_label": ar_label,
+                "ar_label": translate_label(eng_label),
                 "conf": conf,
             }
             if active_scale is not None:
@@ -1573,7 +1640,8 @@ class App:
         except (ValueError, OSError) as exc:
             messagebox.showerror("تعذر حفظ الصورة", str(exc))
             return
-        self.set_status(f"تم حفظ الصورة في: {saved.name}", "green")
+        log_event(self.logger, "info", "image_exported", session_id=self.session_id)
+        self.set_status(f"تم حفظ الصورة: {saved.name}", "green")
 
     def export_current_csv(self):
         if not self.latest_detections:
@@ -1601,7 +1669,39 @@ class App:
         except OSError as exc:
             messagebox.showerror("تعذر التصدير", str(exc))
             return
-        self.set_status(f"تم تصدير النتائج إلى: {saved.name}", "green")
+        log_event(self.logger, "info", "csv_exported", session_id=self.session_id)
+        self.set_status(f"تم تصدير النتائج: {saved.name}", "green")
+
+    def export_batch_csv(self):
+        if not self.snapshots:
+            messagebox.showinfo("لا يوجد سجل", "سجل اللقطات فارغ.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="تصدير كامل سجل اللقطات (CSV)",
+            defaultextension=".csv",
+            filetypes=[("CSV Files", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            ref_len = self._reference_length_cm()
+        except ValueError:
+            ref_len = None
+        try:
+            saved = export_all_snapshots_csv(
+                self.snapshots, path, reference_length_cm=ref_len
+            )
+        except OSError as exc:
+            messagebox.showerror("تعذر تصدير السجل", str(exc))
+            return
+        log_event(
+            self.logger,
+            "info",
+            "batch_csv_exported",
+            session_id=self.session_id,
+            snapshots=len(self.snapshots),
+        )
+        self.set_status(f"تم تصدير السجل الكامل: {saved.name}", "green")
 
     # ============ Snapshots log ============
     def add_snapshot(self, orig_bgr, annotated_bgr, detections):
@@ -1660,6 +1760,9 @@ class App:
 
         snap = self.snapshots[idx]
         self.calibration_mode = False
+        self.manual_measure_mode = False
+        self.manual_points = []
+        self.manual_distance_cm = None
         self.auto_frozen_for_calibration = False
         self.latest_source_frame = snap["orig"].copy()
         self.latest_annotated_frame = snap["annotated"].copy()
@@ -1671,7 +1774,7 @@ class App:
         self.calibration_frame_size = (w, h) if self.cm_per_pixel is not None else None
 
         self._update_calibration_status()
-        self._render_source_with_ruler_overlay(snap["orig"])
+        self._render_source_with_overlays(snap["orig"])
         self.show_on_label(self.lbl_result_img, snap["annotated"])
         self.fill_table(snap["detections"])
         self._update_controls()
@@ -1693,7 +1796,6 @@ class App:
             image_data = np.fromfile(path, dtype=np.uint8)
             img = cv2.imdecode(image_data, cv2.IMREAD_COLOR)
         except (OSError, cv2.error) as exc:
-            LOGGER.exception("Failed to read selected image: %s", path)
             messagebox.showerror("تعذر فتح الصورة", str(exc))
             return
         if img is None:
@@ -1702,6 +1804,9 @@ class App:
 
         self.request_id += 1
         self.calibration_mode = False
+        self.manual_measure_mode = False
+        self.manual_points = []
+        self.manual_distance_cm = None
         self.auto_frozen_for_calibration = False
         self._maybe_restore_saved_calibration(img)
         self.latest_source_frame = img.copy()
@@ -1709,7 +1814,7 @@ class App:
         self.latest_detections = []
         self.latest_source_name = Path(path).name
         self.active_source = "image"
-        self._render_source_with_ruler_overlay(img)
+        self._render_source_with_overlays(img)
         self.clear_table()
         self.lbl_summary.config(text="جارٍ تحليل الصورة…")
         self.lbl_result_img.config(image="", text="جارٍ تحليل الصورة…")
@@ -1728,9 +1833,12 @@ class App:
 
         self.request_id += 1
         self.ruler_points = []
+        self.manual_points = []
+        self.manual_distance_cm = None
         self.cm_per_pixel = None
         self.calibration_frame_size = None
         self.calibration_mode = False
+        self.manual_measure_mode = False
         self.camera_frozen = False
         self.auto_frozen_for_calibration = False
         self._update_calibration_status()
@@ -1787,12 +1895,17 @@ class App:
             self._maybe_restore_saved_calibration(frame)
 
         self.latest_source_frame = frame.copy()
-        self._render_source_with_ruler_overlay(frame)
+        self._render_source_with_overlays(frame)
 
         self.frame_count += 1
         run_now = self.frame_count % INFER_EVERY_N_FRAMES == 0
 
-        if run_now and not self.worker_busy and not self.calibration_mode:
+        if (
+            run_now
+            and not self.worker_busy
+            and not self.calibration_mode
+            and not self.manual_measure_mode
+        ):
             now_ms = int(self.root.tk.call("clock", "milliseconds"))
             if now_ms >= self.next_capture_allowed_at:
                 self._start_analysis(frame, "camera")

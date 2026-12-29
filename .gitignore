@@ -14,9 +14,13 @@ runs/
 .DS_Store
 Thumbs.db
 
-# Local app settings & build artifacts
+# Local app settings, outputs & build artifacts
 settings.json
+logs/
+exports/
 build/
 dist/
-*.spec
+.coverage
+coverage.xml
+htmlcov/
 .github/modernize/

@@ -75,6 +75,24 @@ def bounding_box_length_cm(x1, y1, x2, y2, cm_per_pixel):
     return length_cm
 
 
+def point_to_point_distance_cm(start, end, cm_per_pixel):
+    """Measure the Euclidean distance in centimeters between two image points."""
+    start_x, start_y = _point_coordinates(start, "Start point")
+    end_x, end_y = _point_coordinates(end, "End point")
+    scale = _finite_number(cm_per_pixel, "Scale")
+    if scale <= 0:
+        raise ValueError("Scale must be greater than zero.")
+
+    pixel_distance = math.dist((start_x, start_y), (end_x, end_y))
+    if not math.isfinite(pixel_distance) or pixel_distance <= 0:
+        raise ValueError("Measurement points must be different.")
+
+    distance_cm = pixel_distance * scale
+    if not math.isfinite(distance_cm) or distance_cm <= 0:
+        raise ValueError("Measured distance must be a finite positive value.")
+    return distance_cm
+
+
 def _border_background_color(roi):
     """Estimate background color from a thin border strip around the ROI."""
     height, width = roi.shape[:2]

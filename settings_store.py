@@ -15,6 +15,7 @@ class AppSettings:
     measurement_mode: str = "oriented"  # "oriented" | "bbox"
     filter_noise_classes: bool = True
     keep_calibration: bool = False
+    auto_save_snapshots: bool = False
     saved_cm_per_pixel: Optional[float] = None
     saved_frame_size: Optional[list] = None
 
@@ -79,6 +80,9 @@ def load_settings(path: Path) -> AppSettings:
         ),
         keep_calibration=bool(
             raw.get("keep_calibration", defaults.keep_calibration)
+        ),
+        auto_save_snapshots=bool(
+            raw.get("auto_save_snapshots", defaults.auto_save_snapshots)
         ),
         saved_cm_per_pixel=saved_scale,
         saved_frame_size=saved_size,

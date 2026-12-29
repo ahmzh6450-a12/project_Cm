@@ -1,0 +1,16 @@
+language: ar
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "ruler_measure.py"
+      instructions: "Verify finite-number validation, rotated-contour fallback invariants, and scale positivity checks."
+    - path: "main.py"
+      instructions: "Verify Tkinter thread safety, queue polling, camera resource cleanup, and freeze-frame calibration behavior."
+    - path: "exporter.py"
+      instructions: "Verify Unicode path safety for Windows image export and UTF-8-SIG encoding for CSV."
